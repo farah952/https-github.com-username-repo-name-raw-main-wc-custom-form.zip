@@ -1,0 +1,814 @@
+# Rebuilding plugin files, zipping, and printing content + base64 ZIP.
+import os, json, zipfile, base64, textwrap, pathlib, datetime, shutil
+
+root = "/mnt/data/wc-custom-form"
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root, exist_ok=True)
+
+files = {}
+
+pot_content = textwrap.dedent("""\
+    msgid ""
+    msgstr ""
+    "Project-Id-Version: WC Custom Form\\n"
+    "POT-Creation-Date: {date}\\n"
+    "Language: \\n"
+    "MIME-Version: 1.0\\n"
+    "Content-Type: text/plain; charset=UTF-8\\n"
+    "Content-Transfer-Encoding: 8bit\\n"
+    """.format(date=datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M%z")))
+
+files["languages/wc-custom-form.pot"] = pot_content
+
+files["wc-custom-form.php"] = textwrap.dedent("""\
+    <?php
+    /*
+    Plugin Name: WC Custom Form
+    Description: Replace Add to Cart with a fast, one-click COD order form (popup or embedded).
+    Version: 1.0.0
+    Author: WC Team
+    Text Domain: wc-custom-form
+    Domain Path: /languages
+    */
+    
+    defined( 'ABSPATH' ) || exit;
+    
+    define( 'WCCF_VER', '1.0.0' );
+    define( 'WCCF_PATH', plugin_dir_path( __FILE__ ) );
+    define( 'WCCF_URL', plugin_dir_url( __FILE__ ) );
+    
+    // Load textdomain
+    function wccf_load_textdomain() {
+        load_plugin_textdomain( 'wc-custom-form', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+    }
+    add_action( 'init', 'wccf_load_textdomain', 1 );
+    
+    // Includes
+    require_once WCCF_PATH . 'includes/helpers.php';
+    require_once WCCF_PATH . 'includes/class-wccf-loader.php';
+    require_once WCCF_PATH . 'includes/class-wccf-settings.php';
+    require_once WCCF_PATH . 'includes/class-wccf-form-renderer.php';
+    require_once WCCF_PATH . 'includes/class-wccf-ajax.php';
+    require_once WCCF_PATH . 'includes/class-wccf-order.php';
+    require_once WCCF_PATH . 'includes/class-wccf-sheets.php';
+    
+    // Bootstrap
+    add_action( 'plugins_loaded', function() {
+        $loader = new WCCF\\Loader();
+        $loader->init();
+        // Admin settings
+        if ( is_admin() ) {
+            $settings = new WCCF\\Settings();
+            $settings->init();
+        }
+    } );
+    
+    // Activation / Deactivation
+    register_activation_hook( __FILE__, function() {
+        // Nothing heavy now
+    } );
+    
+    register_deactivation_hook( __FILE__, function() {
+        // Cleanup transient/data if needed
+    } );
+    """)
+
+files["includes/helpers.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    
+    defined( 'ABSPATH' ) || exit;
+    
+    function get_defaults() {
+        return array(
+            'sticky_cta_enabled' => '1',
+            'mode' => 'popup',
+            'cta_text' => __("J'ACHETE - PAIEMENT A LA LIVRAISON", 'wc-custom-form'),
+            'heading' => __("يرجى إكمال النموذج لتقديم طلبك", 'wc-custom-form'),
+            'placeholder_name' => __("Nom", 'wc-custom-form'),
+            'placeholder_phone' => __("Téléphone", 'wc-custom-form'),
+            'placeholder_city' => __("Ville", 'wc-custom-form'),
+            'placeholder_address' => __("Adresse", 'wc-custom-form'),
+            'thank_you_url' => '',
+            'primary_color' => '#2ecc71',
+            'button_color' => '#27ae60',
+            'sticky_bg' => '#ffffff',
+            'texts' => array(),
+            'sheets_enabled' => '',
+            'sheets_api_key' => '',
+            'sheets_sheet_id' => '',
+            'sheet_range' => 'Sheet1!A1:append',
+        );
+    }
+    
+    function get_settings() {
+        $defaults = get_defaults();
+        $opts = get_option( 'wccf_settings', array() );
+        return wp_parse_args( $opts, $defaults );
+    }
+    """)
+
+files["includes/class-wccf-loader.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Loader {
+        public function init() {
+            add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_assets' ) );
+            add_action( 'wp_footer', array( $this, 'maybe_render_form' ), 20 );
+            // Replace add to cart on single product
+            add_action( 'woocommerce_single_product_summary', array( $this, 'render_replace_button' ), 35 );
+            // AJAX
+            new Ajax();
+            // Sheets class instantiated for potential use
+            new Sheets();
+        }
+    
+        public function enqueue_assets() {
+            if ( ! function_exists( 'is_product' ) || ! is_product() ) {
+                return;
+            }
+            wp_register_style( 'wccf-frontend', WCCF_URL . 'assets/css/frontend.css', array(), WCCF_VER );
+            wp_enqueue_style( 'wccf-frontend' );
+    
+            wp_register_script( 'wccf-frontend', WCCF_URL . 'assets/js/frontend.js', array(), WCCF_VER, true );
+            $settings = get_settings();
+            wp_localize_script( 'wccf-frontend', 'wccf_vars', array(
+                'ajax_url' => admin_url( 'admin-ajax.php' ),
+                'nonce'    => wp_create_nonce( 'wccf_submit' ),
+                'product_id'=> get_the_ID(),
+                'settings' => $settings,
+                'i18n' => array(
+                    'required' => __( 'This field is required', 'wc-custom-form' )
+                )
+            ) );
+            wp_enqueue_script( 'wccf-frontend' );
+            // Dashicons
+            wp_enqueue_style( 'dashicons' );
+        }
+    
+        public function render_replace_button() {
+            if ( ! function_exists( 'is_product' ) || ! is_product() ) return;
+            $settings = get_settings();
+            if ( $settings['mode'] === 'popup' ) {
+                printf( '<button class="wccf-open-order button" type="button">%s</button>', esc_html( $settings['cta_text'] ) );
+            }
+        }
+    
+        public function maybe_render_form() {
+            if ( ! function_exists( 'is_product' ) || ! is_product() ) return;
+            global $product;
+            $renderer = new Form_Renderer();
+            $settings = get_settings();
+            if ( $settings['mode'] === 'embedded' ) {
+                echo $renderer->render_embedded( $product );
+            } else {
+                echo $renderer->render_modal( $product );
+            }
+            // Sticky CTA
+            if ( $settings['sticky_cta_enabled'] ) {
+                echo $renderer->render_sticky_cta();
+            }
+        }
+    }
+    """)
+
+# settings class
+files["includes/class-wccf-settings.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Settings {
+        private $option_name = 'wccf_settings';
+    
+        public function init() {
+            add_action( 'admin_menu', array( $this, 'add_menu' ) );
+            add_action( 'admin_init', array( $this, 'register_settings' ) );
+            add_action( 'admin_enqueue_scripts', array( $this, 'admin_assets' ) );
+        }
+    
+        public function add_menu() {
+            add_submenu_page(
+                'woocommerce',
+                __( 'Custom Order Form', 'wc-custom-form' ),
+                __( 'Custom Order Form', 'wc-custom-form' ),
+                'manage_woocommerce',
+                'wccf-settings',
+                array( $this, 'settings_page' )
+            );
+        }
+    
+        public function register_settings() {
+            register_setting( $this->option_name, $this->option_name, array( $this, 'sanitize' ) );
+        }
+    
+        public function sanitize( $input ) {
+            $defaults = get_defaults();
+            $output = wp_parse_args( $input, $defaults );
+            $output['sticky_cta_enabled'] = isset( $input['sticky_cta_enabled'] ) ? '1' : '';
+            $output['mode'] = in_array( $input['mode'], array( 'popup', 'embedded' ) ) ? $input['mode'] : $defaults['mode'];
+            $output['cta_text'] = sanitize_text_field( $input['cta_text'] );
+            $output['heading'] = sanitize_text_field( $input['heading'] );
+            $output['placeholder_name'] = sanitize_text_field( $input['placeholder_name'] );
+            $output['placeholder_phone'] = sanitize_text_field( $input['placeholder_phone'] );
+            $output['placeholder_city'] = sanitize_text_field( $input['placeholder_city'] );
+            $output['placeholder_address'] = sanitize_text_field( $input['placeholder_address'] );
+            $output['thank_you_url'] = esc_url_raw( $input['thank_you_url'] );
+            $output['primary_color'] = sanitize_hex_color( $input['primary_color'] );
+            $output['button_color'] = sanitize_hex_color( $input['button_color'] );
+            $output['sticky_bg'] = sanitize_hex_color( $input['sticky_bg'] );
+            $output['sheets_enabled'] = isset( $input['sheets_enabled'] ) ? '1' : '';
+            $output['sheets_api_key'] = sanitize_text_field( $input['sheets_api_key'] );
+            $output['sheets_sheet_id'] = sanitize_text_field( $input['sheets_sheet_id'] );
+            $output['sheet_range'] = sanitize_text_field( $input['sheet_range'] );
+            return $output;
+        }
+    
+        public function admin_assets( $hook ) {
+            if ( strpos( $hook, 'wccf-settings' ) === false ) return;
+            wp_enqueue_style( 'wccf-admin', WCCF_URL . 'assets/css/admin.css', array(), WCCF_VER );
+            wp_enqueue_script( 'wccf-admin', WCCF_URL . 'assets/js/admin.js', array(), WCCF_VER, true );
+            wp_localize_script( 'wccf-admin', 'wccf_admin_vars', array(
+                'defaults' => get_defaults(),
+            ) );
+        }
+    
+        public function settings_page() {
+            if ( ! current_user_can( 'manage_woocommerce' ) ) return;
+            $settings = get_settings();
+            ?>
+            <div class="wrap">
+                <h1><?php _e( 'WC Custom Form Settings', 'wc-custom-form' ); ?></h1>
+                <form method="post" action="options.php">
+                    <?php settings_fields( $this->option_name ); ?>
+                    <?php do_settings_sections( $this->option_name ); ?>
+                    <?php $opts = get_option( $this->option_name, array() ); ?>
+                    <table class="form-table">
+                        <tr>
+                            <th scope="row"><?php _e( 'Display mode', 'wc-custom-form' ); ?></th>
+                            <td>
+                                <label><input type="radio" name="wccf_settings[mode]" value="popup" <?php checked( $opts['mode'], 'popup' ); ?>> <?php _e( 'Popup', 'wc-custom-form' ); ?></label><br>
+                                <label><input type="radio" name="wccf_settings[mode]" value="embedded" <?php checked( $opts['mode'], 'embedded' ); ?>> <?php _e( 'Embedded', 'wc-custom-form' ); ?></label>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Sticky CTA (mobile)', 'wc-custom-form' ); ?></th>
+                            <td><label><input type="checkbox" name="wccf_settings[sticky_cta_enabled]" value="1" <?php checked( $opts['sticky_cta_enabled'], '1' ); ?>> <?php _e( 'Enable sticky CTA on mobile', 'wc-custom-form' ); ?></label></td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'CTA Text', 'wc-custom-form' ); ?></th>
+                            <td><input class="regular-text" name="wccf_settings[cta_text]" value="<?php echo esc_attr( $opts['cta_text'] ); ?>"></td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Heading', 'wc-custom-form' ); ?></th>
+                            <td><input class="regular-text" name="wccf_settings[heading]" value="<?php echo esc_attr( $opts['heading'] ); ?>"></td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Placeholders', 'wc-custom-form' ); ?></th>
+                            <td>
+                                <input name="wccf_settings[placeholder_name]" value="<?php echo esc_attr( $opts['placeholder_name'] ); ?>"> - <?php _e( 'Name', 'wc-custom-form' ); ?><br>
+                                <input name="wccf_settings[placeholder_phone]" value="<?php echo esc_attr( $opts['placeholder_phone'] ); ?>"> - <?php _e( 'Phone', 'wc-custom-form' ); ?><br>
+                                <input name="wccf_settings[placeholder_city]" value="<?php echo esc_attr( $opts['placeholder_city'] ); ?>"> - <?php _e( 'City', 'wc-custom-form' ); ?><br>
+                                <input name="wccf_settings[placeholder_address]" value="<?php echo esc_attr( $opts['placeholder_address'] ); ?>"> - <?php _e( 'Address', 'wc-custom-form' ); ?><br>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Colors', 'wc-custom-form' ); ?></th>
+                            <td>
+                                <?php _e( 'Primary', 'wc-custom-form' ); ?>: <input type="text" name="wccf_settings[primary_color]" value="<?php echo esc_attr( $opts['primary_color'] ); ?>"> <br>
+                                <?php _e( 'Button', 'wc-custom-form' ); ?>: <input type="text" name="wccf_settings[button_color]" value="<?php echo esc_attr( $opts['button_color'] ); ?>"> <br>
+                                <?php _e( 'Sticky background', 'wc-custom-form' ); ?>: <input type="text" name="wccf_settings[sticky_bg]" value="<?php echo esc_attr( $opts['sticky_bg'] ); ?>">
+                            </td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Thank You URL', 'wc-custom-form' ); ?></th>
+                            <td><input class="regular-text" name="wccf_settings[thank_you_url]" value="<?php echo esc_attr( $opts['thank_you_url'] ); ?>"></td>
+                        </tr>
+                        <tr>
+                            <th><?php _e( 'Google Sheets Integration', 'wc-custom-form' ); ?></th>
+                            <td>
+                                <label><input type="checkbox" name="wccf_settings[sheets_enabled]" value="1" <?php checked( $opts['sheets_enabled'], '1' ); ?>> <?php _e( 'Enable Google Sheets append', 'wc-custom-form' ); ?></label><br>
+                                <?php _e( 'Sheet ID', 'wc-custom-form' ); ?>: <input name="wccf_settings[sheets_sheet_id]" value="<?php echo esc_attr( $opts['sheets_sheet_id'] ); ?>"><br>
+                                <?php _e( 'API Key (if public sheet / API-key flow)', 'wc-custom-form' ); ?>: <input name="wccf_settings[sheets_api_key]" value="<?php echo esc_attr( $opts['sheets_api_key'] ); ?>"><br>
+                                <?php _e( 'Sheet Range (eg. Sheet1!A1:append)', 'wc-custom-form' ); ?>: <input name="wccf_settings[sheet_range]" value="<?php echo esc_attr( $opts['sheet_range'] ); ?>"><br>
+                                <em><?php _e( 'If you need full GSuite auth, use an Apps Script webhook or similar; this field accepts API key for public sheets.', 'wc-custom-form' ); ?></em>
+                            </td>
+                        </tr>
+                    </table>
+                    <?php submit_button(); ?>
+                </form>
+            </div>
+            <?php
+        }
+    }
+    """)
+
+# form-renderer
+files["includes/class-wccf-form-renderer.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Form_Renderer {
+        public function render_modal( $product ) {
+            ob_start();
+            include WCCF_PATH . 'templates/form-modal.php';
+            return ob_get_clean();
+        }
+    
+        public function render_embedded( $product ) {
+            ob_start();
+            include WCCF_PATH . 'templates/form-embedded.php';
+            return ob_get_clean();
+        }
+    
+        public function render_sticky_cta() {
+            $s = get_settings();
+            $text = esc_html( $s['cta_text'] );
+            ob_start(); ?>
+            <div class="wccf-sticky-bar" role="button" tabindex="0" aria-label="<?php echo esc_attr( $text ); ?>">
+                <div class="wccf-sticky-inner"><?php echo $text; ?></div>
+            </div>
+            <?php
+            return ob_get_clean();
+        }
+    }
+    """)
+
+# ajax
+files["includes/class-wccf-ajax.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Ajax {
+        public function __construct() {
+            add_action( 'wp_ajax_wccf_submit_order', array( $this, 'submit' ) );
+            add_action( 'wp_ajax_nopriv_wccf_submit_order', array( $this, 'submit' ) );
+        }
+    
+        public function submit() {
+            check_ajax_referer( 'wccf_submit', 'nonce' );
+            $data = array();
+            $data['product_id'] = intval( $_POST['product_id'] ?? 0 );
+            $data['name'] = sanitize_text_field( $_POST['name'] ?? '' );
+            $data['phone'] = sanitize_text_field( $_POST['phone'] ?? '' );
+            $data['city'] = sanitize_text_field( $_POST['city'] ?? '' );
+            $data['address'] = sanitize_text_field( $_POST['address'] ?? '' );
+    
+            $errors = array();
+            if ( empty( $data['name'] ) ) $errors['name'] = __( 'Required', 'wc-custom-form' );
+            if ( empty( $data['phone'] ) ) $errors['phone'] = __( 'Required', 'wc-custom-form' );
+            if ( empty( $data['city'] ) ) $errors['city'] = __( 'Required', 'wc-custom-form' );
+            if ( empty( $data['address'] ) ) $errors['address'] = __( 'Required', 'wc-custom-form' );
+            if ( ! $data['product_id'] ) $errors['product'] = __( 'Invalid product', 'wc-custom-form' );
+    
+            if ( ! empty( $errors ) ) {
+                wp_send_json( array( 'success' => false, 'errors' => $errors ), 400 );
+            }
+    
+            $order_id = Order::create_order( $data['product_id'], $data );
+            if ( is_wp_error( $order_id ) ) {
+                wp_send_json( array( 'success' => false, 'errors' => array( 'server' => $order_id->get_error_message() ) ), 500 );
+            }
+    
+            // Append to Sheets if enabled (best-effort)
+            $s = get_settings();
+            if ( ! empty( $s['sheets_enabled'] ) && ! empty( $s['sheets_api_key'] ) && ! empty( $s['sheets_sheet_id'] ) ) {
+                try {
+                    $sheets = new Sheets();
+                    $sheets->append_row( array(
+                        current_time( 'mysql' ),
+                        $order_id,
+                        $data['product_id'],
+                        get_the_title( $data['product_id'] ),
+                        wc_get_product( $data['product_id'] )->get_price(),
+                        $data['name'],
+                        $data['phone'],
+                        $data['city'],
+                        $data['address']
+                    ) );
+                } catch ( \\Exception $e ) {
+                    // log silently
+                    error_log( 'WCCF Sheets error: ' . $e->getMessage() );
+                }
+            }
+    
+            $redirect = (!empty($s['thank_you_url'])) ? esc_url( $s['thank_you_url'] ) : wc_get_checkout_url();
+            wp_send_json( array( 'success' => true, 'redirect' => $redirect, 'order_id' => $order_id ) );
+        }
+    }
+    """)
+
+# order class
+files["includes/class-wccf-order.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Order {
+        public static function create_order( $product_id, $data ) {
+            if ( ! function_exists( 'wc_create_order' ) ) {
+                return new \\WP_Error( 'no_wc', __( 'WooCommerce not active', 'wc-custom-form' ) );
+            }
+    
+            do_action( 'wccf_before_create_order', $product_id, $data );
+    
+            $product = wc_get_product( $product_id );
+            if ( ! $product ) {
+                return new \\WP_Error( 'bad_product', __( 'Invalid product', 'wc-custom-form' ) );
+            }
+    
+            $order = wc_create_order();
+            $order->add_product( $product, 1 ); // qty 1 for now
+            // Set billing - store minimal data
+            $address = array(
+                'first_name' => $data['name'],
+                'last_name'  => '',
+                'address_1'  => $data['address'],
+                'city'       => $data['city'],
+                'phone'      => $data['phone'],
+            );
+            $order->set_address( $address, 'billing' );
+            $order->set_address( $address, 'shipping' );
+            $order->set_payment_method( 'cod' );
+            $order->set_customer_id( get_current_user_id() ?: 0 );
+            $order->calculate_totals();
+            $order->save();
+    
+            // add meta/note
+            $order->add_order_note( sprintf( __('Order created via WC Custom Form — %s', 'wc-custom-form' ), $data['name'] ) );
+            update_post_meta( $order->get_id(), '_wccf_phone', $data['phone'] );
+            update_post_meta( $order->get_id(), '_wccf_city', $data['city'] );
+            update_post_meta( $order->get_id(), '_wccf_address', $data['address'] );
+    
+            do_action( 'wccf_after_create_order', $order->get_id(), $data );
+            return $order->get_id();
+        }
+    }
+    """)
+
+# sheets class (best-effort using API key + append to public sheet)
+files["includes/class-wccf-sheets.php"] = textwrap.dedent("""\
+    <?php
+    namespace WCCF;
+    defined( 'ABSPATH' ) || exit;
+    
+    class Sheets {
+        public function append_row( $values = array() ) {
+            $s = get_settings();
+            $api_key = $s['sheets_api_key'];
+            $sheet_id = $s['sheets_sheet_id'];
+            $range = $s['sheet_range'] ? $s['sheet_range'] : 'Sheet1!A1:append';
+            if ( empty( $api_key ) || empty( $sheet_id ) ) {
+                throw new \\Exception( 'Sheets missing config' );
+            }
+            $url = sprintf( 'https://sheets.googleapis.com/v4/spreadsheets/%s/values/%s:append?valueInputOption=USER_ENTERED&key=%s', rawurlencode( $sheet_id ), rawurlencode( $range ), rawurlencode( $api_key ) );
+            $body = array( 'values' => array( $values ) );
+            $response = wp_remote_post( $url, array(
+                'headers' => array( 'Content-Type' => 'application/json' ),
+                'body' => wp_json_encode( $body ),
+                'timeout' => 15,
+            ) );
+            if ( is_wp_error( $response ) ) {
+                throw new \\Exception( $response->get_error_message() );
+            }
+            $code = wp_remote_retrieve_response_code( $response );
+            if ( $code >= 400 ) {
+                throw new \\Exception( 'Sheets API error code ' . $code );
+            }
+            return true;
+        }
+    }
+    """)
+
+# Templates
+os.makedirs(os.path.join(root, "templates"), exist_ok=True)
+files["templates/form-modal.php"] = textwrap.dedent("""\
+    <?php
+    defined( 'ABSPATH' ) || exit;
+    $s = WCCF\\get_settings();
+    $product = isset( $product ) ? $product : wc_get_product( get_the_ID() );
+    $price = $product ? wc_price( $product->get_price() ) : '';
+    ?>
+    <div class="wccf-modal" id="wccf-modal" aria-hidden="true">
+      <div class="wccf-modal-inner" role="dialog" aria-modal="true" aria-label="<?php echo esc_attr( $s['heading'] ); ?>">
+        <button class="wccf-modal-close" aria-label="<?php _e( 'Close', 'wc-custom-form' ); ?>">&times;</button>
+        <div class="wccf-card">
+          <h2 class="wccf-heading"><?php echo esc_html( $s['heading'] ); ?> <span class="wccf-stars">★★★★★</span></h2>
+          <form id="wccf-form" class="wccf-form" novalidate>
+            <input type="hidden" name="product_id" value="<?php echo esc_attr( $product->get_id() ); ?>">
+            <label><?php _e( 'Nom Complet', 'wc-custom-form' ); ?> *<input name="name" placeholder="<?php echo esc_attr( $s['placeholder_name'] ); ?>" required></label>
+            <label><?php _e( 'Téléphone', 'wc-custom-form' ); ?> *<input name="phone" placeholder="<?php echo esc_attr( $s['placeholder_phone'] ); ?>" required></label>
+            <label><?php _e( 'Ville', 'wc-custom-form' ); ?> *<input name="city" placeholder="<?php echo esc_attr( $s['placeholder_city'] ); ?>" required></label>
+            <label><?php _e( 'Adresse', 'wc-custom-form' ); ?> *<input name="address" placeholder="<?php echo esc_attr( $s['placeholder_address'] ); ?>" required></label>
+            <div class="wccf-totals">
+              <div class="row"><span><?php _e( 'Sous-total', 'wc-custom-form' ); ?></span><span class="val"><?php echo $price; ?></span></div>
+              <div class="row"><span><?php _e( 'Livraison', 'wc-custom-form' ); ?></span><span class="val"><?php _e( 'Gratuit', 'wc-custom-form' ); ?></span></div>
+              <div class="row total"><span><?php _e( 'Total', 'wc-custom-form' ); ?></span><span class="val"><?php echo $price; ?></span></div>
+            </div>
+            <button type="submit" class="wccf-cta shake"><?php echo esc_html( $s['cta_text'] ); ?></button>
+          </form>
+        </div>
+      </div>
+    </div>
+    """)
+
+files["templates/form-embedded.php"] = textwrap.dedent("""\
+    <?php
+    defined( 'ABSPATH' ) || exit;
+    $s = WCCF\\get_settings();
+    $product = isset( $product ) ? $product : wc_get_product( get_the_ID() );
+    $price = $product ? wc_price( $product->get_price() ) : '';
+    ?>
+    <div class="wccf-embedded" id="wccf-embedded-form">
+      <div class="wccf-card">
+        <h2 class="wccf-heading"><?php echo esc_html( $s['heading'] ); ?> <span class="wccf-stars">★★★★★</span></h2>
+        <form id="wccf-form" class="wccf-form" novalidate>
+          <input type="hidden" name="product_id" value="<?php echo esc_attr( $product->get_id() ); ?>">
+          <label><?php _e( 'Nom Complet', 'wc-custom-form' ); ?> *<input name="name" placeholder="<?php echo esc_attr( $s['placeholder_name'] ); ?>" required></label>
+          <label><?php _e( 'Téléphone', 'wc-custom-form' ); ?> *<input name="phone" placeholder="<?php echo esc_attr( $s['placeholder_phone'] ); ?>" required></label>
+          <label><?php _e( 'Ville', 'wc-custom-form' ); ?> *<input name="city" placeholder="<?php echo esc_attr( $s['placeholder_city'] ); ?>" required></label>
+          <label><?php _e( 'Adresse', 'wc-custom-form' ); ?> *<input name="address" placeholder="<?php echo esc_attr( $s['placeholder_address'] ); ?>" required></label>
+          <div class="wccf-totals">
+            <div class="row"><span><?php _e( 'Sous-total', 'wc-custom-form' ); ?></span><span class="val"><?php echo $price; ?></span></div>
+            <div class="row"><span><?php _e( 'Livraison', 'wc-custom-form' ); ?></span><span class="val"><?php _e( 'Gratuit', 'wc-custom-form' ); ?></span></div>
+            <div class="row total"><span><?php _e( 'Total', 'wc-custom-form' ); ?></span><span class="val"><?php echo $price; ?></span></div>
+          </div>
+          <button type="submit" class="wccf-cta shake"><?php echo esc_html( $s['cta_text'] ); ?></button>
+        </form>
+      </div>
+    </div>
+    """)
+
+# assets CSS
+os.makedirs(os.path.join(root, "assets/css"), exist_ok=True)
+files["assets/css/frontend.css"] = textwrap.dedent("""\
+    /* Minimal, performant styles for WC Custom Form */
+    .wccf-modal { position: fixed; left:0;top:0;right:0;bottom:0;background: rgba(0,0,0,0.5); display:none; align-items:center; justify-content:center; z-index:99999; }
+    .wccf-modal[aria-hidden="false"]{ display:flex; }
+    .wccf-modal-inner{ max-width:520px; width:95%; }
+    .wccf-card{ background:#fff; border-radius:12px; padding:20px; box-shadow:0 6px 22px rgba(0,0,0,0.12); border:1px solid rgba(0,0,0,0.04); }
+    .wccf-heading{ font-size:18px; margin:0 0 10px; display:flex; align-items:center; justify-content:space-between; }
+    .wccf-stars{ color:#f1c40f; font-size:14px; margin-left:8px; }
+    .wccf-form label{ display:block; margin-bottom:10px; font-size:14px; }
+    .wccf-form input{ width:100%; padding:10px 12px; border-radius:8px; border:1px solid #e6e6e6; box-sizing:border-box; }
+    .wccf-totals{ margin:14px 0; background:#fafafa; padding:10px; border-radius:8px; }
+    .wccf-totals .row{ display:flex; justify-content:space-between; margin:6px 0; font-size:14px; }
+    .wccf-totals .row.total{ font-weight:700; font-size:16px; }
+    .wccf-cta{ width:100%; padding:12px; border-radius:10px; border:0; cursor:pointer; background:#27ae60; color:#fff; font-weight:700; }
+    .wccf-cta.shake{ animation: wccf-shake 1s ease-in-out 0s 1; }
+    @keyframes wccf-shake{ 0%{ transform:translateY(0)} 20%{ transform:translateY(-3px)} 40%{ transform:translateY(0)} 60%{ transform:translateY(-2px)} 100%{ transform:translateY(0)} }
+    .wccf-modal-close{ float:right; font-size:22px; border:0; background:transparent; cursor:pointer; }
+    .wccf-embedded{ margin-top:20px; }
+    /* Sticky bar for mobile */
+    .wccf-sticky-bar{ position:fixed; left:0; right:0; bottom:0; z-index:99998; display:none; }
+    @media (max-width: 768px){
+        .wccf-sticky-bar{ display:block; background:#fff; padding:10px; border-top:1px solid #eee; }
+        .wccf-sticky-inner{ max-width:1200px; margin:0 auto; background:#27ae60; color:#fff; padding:12px; border-radius:8px; text-align:center; font-weight:700; }
+    }
+    /* RTL support */
+    html[dir="rtl"] .wccf-heading{ direction:rtl; }
+    """)
+
+files["assets/css/admin.css"] = textwrap.dedent("""\
+    .wrap h1{ margin-bottom:20px; }
+    .form-table input{ width: 60%; }
+    """)
+
+# assets JS
+os.makedirs(os.path.join(root, "assets/js"), exist_ok=True)
+files["assets/js/frontend.js"] = textwrap.dedent("""\
+    (function(){
+        const vars = window.wccf_vars || {};
+        const openButtons = document.querySelectorAll('.wccf-open-order');
+        function openModal(){
+            const modal = document.getElementById('wccf-modal');
+            if(!modal) return;
+            modal.setAttribute('aria-hidden','false');
+            document.body.classList.add('wccf-modal-open');
+            // add shake once
+            const cta = modal.querySelector('.wccf-cta');
+            if(cta) cta.classList.add('shake');
+            // focus
+            const first = modal.querySelector('input[name=name]');
+            if(first) first.focus();
+            // hide sticky
+            const sticky = document.querySelector('.wccf-sticky-bar');
+            if(sticky) sticky.style.display='none';
+        }
+        function closeModal(){
+            const modal = document.getElementById('wccf-modal');
+            if(!modal) return;
+            modal.setAttribute('aria-hidden','true');
+            document.body.classList.remove('wccf-modal-open');
+            const sticky = document.querySelector('.wccf-sticky-bar');
+            if(sticky) sticky.style.display='block';
+        }
+        openButtons.forEach(b=>b.addEventListener('click', openModal));
+        document.addEventListener('click', function(e){
+            if(e.target.matches('.wccf-modal-close')) closeModal();
+            if(e.target.matches('.wccf-sticky-bar, .wccf-sticky-inner')) {
+                // depending on mode, open modal or scroll to embedded
+                if(vars.settings && vars.settings.mode === 'popup') openModal();
+                else {
+                    const embedded = document.getElementById('wccf-embedded-form');
+                    if(embedded) embedded.scrollIntoView({behavior:'smooth', block:'center'});
+                }
+            }
+        });
+        document.addEventListener('keydown', function(e){
+            if(e.key === 'Escape') closeModal();
+        });
+        // Form submit via fetch
+        document.addEventListener('submit', function(e){
+            if(!e.target.matches('#wccf-form')) return;
+            e.preventDefault();
+            const form = e.target;
+            const fd = new FormData(form);
+            fd.append('action','wccf_submit_order');
+            fd.append('nonce', vars.nonce);
+            // send
+            fetch(vars.ajax_url, { method:'POST', body: fd, credentials: 'same-origin' })
+            .then(r=>r.json())
+            .then(json=>{
+                if(json.success){
+                    window.location = json.redirect;
+                } else if(json.errors){
+                    // show simple alerts
+                    alert(Object.values(json.errors).join('\\n'));
+                }
+            }).catch(err=>{ console.error(err); alert('Server error'); });
+        });
+        // Hide sticky when form visible (simple intersection)
+        const sticky = document.querySelector('.wccf-sticky-bar');
+        const embedded = document.getElementById('wccf-embedded-form');
+        if(sticky && embedded){
+            const io = new IntersectionObserver(entries=>{
+                entries.forEach(en=>{
+                    if(en.isIntersecting) sticky.style.display='none'; else sticky.style.display='block';
+                });
+            }, {threshold:0.1});
+            io.observe(embedded);
+        }
+    })();
+    """)
+
+files["assets/js/admin.js"] = textwrap.dedent("""\
+    (function(){
+        // Minimal admin enhancements later-ready
+        console.log('WCCF admin loaded');
+    })();
+    """)
+
+# icons
+os.makedirs(os.path.join(root, "assets/icons"), exist_ok=True)
+files["assets/icons/stars.svg"] = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="14"><text y="12" font-size="12" fill="#f1c40f">★★★★★</text></svg>'
+
+# templates done above
+
+# readme.txt
+files["readme.txt"] = textwrap.dedent("""\
+    === WC Custom Form ===
+    Contributors: wc-team
+    Tags: woocommerce, cod, form, sticky, popup
+    Requires at least: 6.0
+    Tested up to: 6.4
+    Stable tag: 1.0.0
+    License: MIT
+    License URI: https://opensource.org/licenses/MIT
+    
+    Quick description: Replace Add to Cart with a lightweight one-click COD order form (popup or embedded), optional Google Sheets append.
+    
+    Installation:
+     1. Upload the plugin folder to /wp-content/plugins/
+     2. Activate the plugin through the 'Plugins' screen in WordPress
+     3. Go to WooCommerce → Custom Order Form to configure settings.
+    
+    Changelog:
+    = 1.0.0 =
+    * Initial release - popup and embedded form, AJAX order creation (COD), optional Sheets append.
+    """)
+
+# LICENSE
+files["LICENSE"] = textwrap.dedent("""\
+    MIT License
+    
+    Copyright (c) 2025 WC Team
+    
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+    
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+    """)
+
+# build/make-zip-instructions.txt
+os.makedirs(os.path.join(root, "build"), exist_ok=True)
+files["build/make-zip-instructions.txt"] = textwrap.dedent("""\
+    To decode and install the plugin zip from wc-custom-form.zip.base64:
+    
+    macOS/Linux:
+      base64 -d wc-custom-form.zip.base64 > wc-custom-form.zip
+    Windows (PowerShell):
+      certutil -decode wc-custom-form.zip.base64 wc-custom-form.zip
+    
+    Then in WP admin: Plugins > Add New > Upload Plugin > choose wc-custom-form.zip
+    """)
+
+# Write files to disk
+for path, content in files.items():
+    full = os.path.join(root, path)
+    d = os.path.dirname(full)
+    os.makedirs(d, exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(content)
+
+# Create dist zip
+dist_dir = os.path.join(root, "dist")
+os.makedirs(dist_dir, exist_ok=True)
+zip_path = os.path.join(dist_dir, "wc-custom-form.zip")
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    for dirpath, dirnames, filenames in os.walk(root):
+        # skip dist file itself to avoid recursion
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            arcname = os.path.relpath(fp, root)
+            if arcname == "dist/wc-custom-form.zip": continue
+            zf.write(fp, arcname)
+
+# base64 encode
+with open(zip_path, "rb") as f:
+    b64 = base64.b64encode(f.read()).decode('ascii')
+
+b64_path = os.path.join(dist_dir, "wc-custom-form.zip.base64")
+with open(b64_path, "w", encoding="utf-8") as f:
+    f.write(b64)
+
+# Print each file as requested, in order
+order = [
+    "wc-custom-form.php", "readme.txt", "LICENSE", "languages/wc-custom-form.pot",
+    "includes/class-wccf-loader.php", "includes/class-wccf-settings.php", "includes/class-wccf-form-renderer.php",
+    "includes/class-wccf-ajax.php", "includes/class-wccf-order.php", "includes/class-wccf-sheets.php", "includes/helpers.php",
+    "assets/css/frontend.css", "assets/css/admin.css", "assets/js/frontend.js", "assets/js/admin.js",
+    "assets/icons/stars.svg", "templates/form-embedded.php", "templates/form-modal.php",
+    "build/make-zip-instructions.txt", "dist/wc-custom-form.zip.base64"
+]
+
+out = []
+for p in order:
+    out.append("### /" + p)
+    out.append("```")
+    with open(os.path.join(root, p), "r", encoding="utf-8") as f:
+        out.append(f.read())
+    out.append("```")
+
+# Append quick test plan and troubleshooting to output
+quick_test = textwrap.dedent("""\
+    Quick Test Plan:
+    1. Activate plugin via WP admin > Plugins.
+    2. Go to WooCommerce → Custom Order Form. Toggle 'mode' between Popup and Embedded. Save.
+    3. Visit a single product page:
+       - Popup mode: you should see the CTA button (replacing add to cart). Click to open modal.
+       - Embedded mode: the form should appear under product summary.
+    4. On mobile (or device emulation <=768px): Sticky CTA bar appears at bottom if enabled. Tap it to open or scroll to form.
+    5. Fill form and submit. After success you should be redirected to the Thank You URL if set, otherwise to checkout page. Verify a WooCommerce order (payment method COD) is created in WooCommerce > Orders.
+    6. If Google Sheets enabled with API key and public sheet, the row should append (best-effort).
+    """)
+
+troubleshoot = textwrap.dedent("""\
+    Troubleshooting:
+    - Nonces/permissions: Ensure AJAX nonce 'wccf_submit' is present (scripts localized). If AJAX returns 403, check plugins that block admin-ajax.php.
+    - Permalinks: If checkout redirect fails, visit Settings > Permalinks and save to flush rules.
+    - Console errors: Open DevTools -> Console/Network to inspect responses from admin-ajax.php.
+    - Sheets auth: The plugin uses a simple API-key based append (public sheet or correct permission). For private sheets configure an Apps Script webhook or use a server service account integration.
+    """)
+
+out.append("### /README-QUICK-TEST-PLAN.txt")
+out.append("```")
+out.append(quick_test)
+out.append("```")
+
+out.append("### /TROUBLESHOOTING.txt")
+out.append("```")
+out.append(troubleshoot)
+out.append("```")
+
+# Print everything as one big blob (the python_user_visible tool will show it)
+print("\\n\\n".join(out))
+
+# Also print path to base64 file for download reference
+print("\\n\nBase64 ZIP saved at: " + b64_path)
+
